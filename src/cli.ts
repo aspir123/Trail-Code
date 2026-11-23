@@ -66,7 +66,9 @@ import { listSessionIds, readSession, sessionDir } from "./claude/state.js";
 import { costLabel, listNotes, noteName, notePlace, noteTargets, readingTokens, commitLines, PERSONAL_SAVED_LINE, PR_SPEEDUP, SECTIONS, tokensWorthSaying, sectionLead, shortDate, tokensLabel, writeNote, type Note, mentionedFiles } from "./notes/notes.js";
 import { aboutTerms, currentSessionCost } from "./notes/session-cost.js";
 import { flatLine, unmarkedWords } from "./notes/flatten.js";
-import { beginLookBack, finishLookBack, type FoundSkill } from "./init/run.js";
+import { beginLookBack, finishLookBack, type FoundSkill, type SessionsKept } from "./init/run.js";
+import { planEnding, sayEnding, type Ending } from "./init/first-minute.js";
+import { discoverOffThread } from "./init/discover-worker.js";
 import { keepCommand } from "./init/keep.js";
 import { recordInit, snapInit } from "./init/install-paths.js";
 import { finishPair, PairRun, validPairCode } from "./cloud/pair.js";
@@ -129,8 +131,8 @@ import {
   track,
   trackFirstRunIfNew,
 } from "./telemetry/index.js";
-import { bundleSession, listLines, MAX_GZ_BYTES, pickSession, previewLines, redactedCount, sessionsHere, shareSessionEnabled, shortId, sizeLabel, whoIAm } from "./cloud/share-session.js";
-import { bundlePreviewLines, deleteCode, deleteHash, itemPayload, leaveOut, newCopyDir, newSentState, parseDeleteCode, parseLeaveOut, prepareBundle, readSent, unfinishedCopy, writeSent, type Manifest, type SentState } from "./cloud/share-bundle.js";
+import { bundleSession, listLines, MAX_GZ_BYTES, pickSession, previewLines, redactedCount, sessionsHere, shortId, sizeLabel, whoIAm } from "./cloud/share-session.js";
+import { bundlePreviewLines, deleteCode, deleteHash, itemPayload, leaveOut, newCopyDir, newSentState, parseDeleteCode, parseLeaveOut, prepareBundle, readSent, sendAsk, unfinishedCopy, writeSent, type Manifest, type SentState } from "./cloud/share-bundle.js";
 import { trailHome } from "./notes/trail-home.js";
 import { readSyncState, runSync, syncDir, writeSyncState, type SyncState } from "./cloud/share-sync.js";
 import { hasShareSyncHook, installShareSyncHook, removeShareSyncHook, settingsPath, type HookResult } from "./cloud/share-hook.js";
@@ -1961,12 +1963,17 @@ async function runInitCommand(dir: string, opts: InitOptions, progress?: InitPro
     // What the look-back read, for the --pair and --connect pages, and the skills it found (--pair names them).
     let sessionsRead = 0;
     let skillsFound: FoundSkill[] = [];
+    // trail's last lines (first-minute.ts) say the learnings from past sessions themselves, so the ✓ list
+    // below leaves them out; --pair's page and a workspace parent keep it.
+    const ends = lookBack !== null && !pair && !children.length;
+    let keptFromSessions: SessionsKept | undefined;
     if (lookBack) {
       // With --pair the person reviews what was found on Trail's page, so no screen here, as with no terminal.
       const screen = tty && !pair;
       const learned = await finishLookBack(repo, lookBack.reads, { yes: opts.yes === true, verbose: opts.verbose === true, say: (l) => console.error(l), ...(screen ? { io: { stdin: process.stdin, stdout: process.stderr } } : {}) });
       // #662's lines for the team rows it kept with no screen, in its words.
       const { fromReviews, fromSessions, fromMemory } = learned.teamKept ?? { fromReviews: null, fromSessions: null, fromMemory: null };
+      keptFromSessions = learned.fromSessions;
       if (fromReviews?.saved.length) {
         const n = fromReviews.saved.length;
         const what = n < fromReviews.offered ? `kept ${n} of the ${fromReviews.offered} learnings` : `${n} learning${n === 1 ? "" : "s"}`;
@@ -1977,7 +1984,7 @@ async function runInitCommand(dir: string, opts: InitOptions, progress?: InitPro
           console.error(`    ${note.scope === "personal" ? "just for you " : "for your team"} · ${note.title}${prs.length ? ` (${prs.map((n) => `#${n}`).join(", ")})` : ""}`);
         });
       }
-      if (fromSessions?.saved.length) {
+      if (fromSessions?.saved.length && !ends) {
         const n = fromSessions.saved.length;
         console.error(`✓ ${n < fromSessions.offered ? `kept ${n} of the ${fromSessions.offered} learnings` : `${n} learning${n === 1 ? "" : "s"}`} from your past Claude sessions here`);
         for (const note of fromSessions.saved) console.error(`    ${note.scope === "personal" ? "just for you " : "for your team"} · ${note.title}`);
@@ -2004,7 +2011,8 @@ async function runInitCommand(dir: string, opts: InitOptions, progress?: InitPro
       learnedNow = learned.kept > 0;
       teamSaved = learned.team;
       if (learnedNow) {
-        console.error("· Claude follows them from your next session");
+        // The last lines show it happen instead.
+        if (!ends) console.error("· Claude follows them from your next session");
         if (learned.inRepo && !justMe) console.error(commitLines({}, teammatesOn(repo), "repo").uncommitted);
       }
     }
@@ -2031,6 +2039,14 @@ async function runInitCommand(dir: string, opts: InitOptions, progress?: InitPro
         if (r.stdout.startsWith("??")) keepOutOfGit(repo, rel);
         else if (r.stdout.trim()) inGit.push(rel);
       }
+    // What the last lines will say, worked out before anything is printed: the person's last task here, the learnings
+    // that bear on it, and a prompt that brings one up (or one live lookup). Read from this machine only.
+    let ending: Ending | null = null;
+    if (ends) {
+      const notes = listNotes(repo);
+      const sessions = notes.length ? (await discoverOffThread(repo, home)).sessions : null;
+      ending = planEnding({ repo, notes, kept: keptFromSessions?.notes ?? [], sources: keptFromSessions?.sources, sessions, contextDir: program.opts<GlobalOpts>().dir });
+    }
 
     if (!verbose) {
       // What there is to commit: the top-level entries the picked agents wrote.
@@ -2044,7 +2060,8 @@ async function runInitCommand(dir: string, opts: InitOptions, progress?: InitPro
         const top = TRAIL && rel === ".claude/settings.json" ? rel : parts.length > 1 ? `${parts[0]}/` : parts[0]!;
         if (!tops.includes(top)) tops.push(top);
       }
-      console.error(`· restart your agents so a new session picks up ${brand()}`);
+      // The last lines' "start a new Claude Code session here" says it, for Claude Code.
+      if (!ending?.tryPrompt && !ending?.lookup) console.error(`· restart your agents so a new session picks up ${brand()}`);
       if (TRAIL && !tops.includes(".trail/")) tops.push(".trail/");
       // Only what git sees as new or changed: a teammate's init over committed files has nothing to commit.
       const changedTops = tops.filter((t) => {
@@ -2072,12 +2089,18 @@ async function runInitCommand(dir: string, opts: InitOptions, progress?: InitPro
     const graphs = (children.length ? children.map((c) => join(repo, c)) : [repo])
       .map((d) => loadGraphCached(contextDirFor(d, children.length ? undefined : globalDir)))
       .filter((g): g is NonNullable<typeof g> => g !== null);
+    if (ending) {
+      // y/n on each learning only for the person at their own terminal, who didn't ask for --yes.
+      const asks = tty && !opts.yes && lookBack?.reads.person.ok === true && !lookBack.reads.agent;
+      await sayEnding(ending, repo, { say: (l) => console.error(l), tryIt: !verbose, ...(asks ? { io: { stdin: process.stdin, stdout: process.stderr } } : {}) });
+    }
     if (verbose) console.error(
       "\n" +
         formatInitEpilogue({
           graphBuilt: graphs.length > 0,
           nodes: graphs.reduce((n, g) => n + g.meta.nodeCount, 0),
           edges: graphs.reduce((n, g) => n + g.meta.edgeCount, 0),
+          ...(ending?.tryPrompt ? { tryPrompt: ending.tryPrompt.prompt } : {}),
         }),
     );
     // Hand what was found to the review page, and leave a child waiting for
@@ -2583,8 +2606,13 @@ const INTERNAL_ONLY = "✗ internal only: share-session is for the Trail team, s
  * decides by the signed-in email. This repo's workspace is asked first. Null
  * after saying why there is none.
  */
-async function shareCloud(repoKey: string | null): Promise<Cloud | null> {
-  const all = readClouds();
+async function shareCloud(repoKey: string | null, dir: string): Promise<Cloud | null> {
+  let all = readClouds();
+  // A laptop that never signed in signs in here, so one install line and this command are all a teammate runs.
+  if (!all.length) {
+    if (!(await signInToShare(dir))) return null;
+    all = readClouds();
+  }
   const mine = repoKey ? cloudIn(all, repoKey) : null;
   let failed: string | null = null;
   for (const c of mine ? [mine, ...all.filter((x) => x !== mine)] : all) {
@@ -2595,6 +2623,34 @@ async function shareCloud(repoKey: string | null): Promise<Cloud | null> {
   console.error(failed ? `✗ couldn't check with Trail · ${failed}` : INTERNAL_ONLY);
   process.exitCode = 1;
   return null;
+}
+
+/**
+ * Sign this laptop in on the way to sharing, the way `trail login` does in a
+ * terminal: the link, the browser, then wait. Without a terminal there's
+ * nobody to click, so it says what to run and stops. True once signed in;
+ * whether Trail lets that email share is still asked after.
+ */
+async function signInToShare(dir: string): Promise<boolean> {
+  if (!process.stdout.isTTY) {
+    console.error(`✗ not signed in to Trail · run ${cmd("graft login")}, then ${cmd("graft share-session")} again (Trail team only: a trailhq.com or nanonets.com email)`);
+    process.exitCode = 1;
+    return false;
+  }
+  rememberRepo(dir);
+  const url = loginLink(dir);
+  console.error(`· share-session is for the Trail team: sign in to Trail first, with your trailhq.com or nanonets.com email:\n  ${url}`);
+  openBrowser(url);
+  console.error("· waiting for you to sign in · ctrl-c stops");
+  const got = await waitForConnect({ waitMs: 10 * 60 * 1000 });
+  if (got && "cloud" in got) {
+    addAgentEntries();
+    console.error(`✓ signed in to workspace ${got.cloud.workspace.name}`);
+    return true;
+  }
+  console.error(got && "error" in got ? `✗ ${got.error} · run ${cmd("graft share-session")} again for a new link` : `· not signed in yet · run ${cmd("graft share-session")} again once you have`);
+  process.exitCode = 1;
+  return false;
 }
 
 /** Ask on the terminal for a line; a closed input is null. */
@@ -2641,15 +2697,10 @@ function shareSessionCommand(name = "share-session"): Command {
     .action(async (pick: string | undefined, opts: { list?: boolean; days: string; leaveOut?: string; yes?: boolean; delete?: string; once?: boolean; stop?: boolean }) => {
       const dir = process.cwd();
       const here = workspaceRepo(dir);
-      // Taking back and stopping work without the flag: someone who tried it must always be able to undo it.
+      // Stopping needs no sign-in: someone who tried it must always be able to stop it.
       if (opts.stop) return stopSync(here.checkout);
-      if (!opts.delete && !shareSessionEnabled()) {
-        console.error(`✗ share-session isn't on in this release yet; to try it, run TRAIL_SHARE_SESSION=1 ${cmd("graft share-session")}`);
-        process.exitCode = 1;
-        return;
-      }
       const repoKey = here.git && !here.key.startsWith("local/") ? here.key : null;
-      const cloud = await shareCloud(repoKey);
+      const cloud = await shareCloud(repoKey, dir);
       if (!cloud) return;
       if (opts.delete) return deleteShared(cloud, opts.delete, here.checkout);
       if (opts.list) {
@@ -2790,9 +2841,9 @@ async function shareWholeClaude(cloud: Cloud, opts: { days: number; leaveOut?: s
     track("share_bundle", { outcome: "declined", items_bucket: shareItemsBucket(m.items.length), size_bucket: shareSizeBucket(bundleGz(m)) }, { repo: checkout });
     console.error("· nothing sent, and the copy is deleted");
   };
-  const all = opts.sync ? "Send all of this, and keep sending?" : "Send all of this?";
+  // Asked until y or n: folders can be left out in more than one go, and the preview shows what's left each time.
   for (;;) {
-    const a = await askLine(`${all} y · n · or folder numbers to leave out (like 3 7): `);
+    const a = await askLine(sendAsk(m, m.dropped.length > 0));
     if (a === null || /^(n|no)?$/i.test(a)) return declined();
     if (/^y(es)?$/i.test(a)) return void (await sendCopy(cloud, out, m, newSentState(), checkout, opts.sync));
     const ns = parseLeaveOut(a, m);
@@ -2802,8 +2853,6 @@ async function shareWholeClaude(cloud: Cloud, opts: { days: number; leaveOut?: s
     }
     m = leaveOut(out, m, ns);
     show();
-    if (await askYes(opts.sync ? "Send the rest, and keep sending? [y/N] " : "Send the rest? [y/N] ")) return void (await sendCopy(cloud, out, m, newSentState(), checkout, opts.sync));
-    return declined();
   }
 }
 
@@ -2862,6 +2911,7 @@ async function sendCopy(cloud: Cloud, dir: string, m: Manifest, sent: SentState,
       excluded: m.dropped,
       dirs: m.dirs ?? [],
       sessions: Object.fromEntries(m.items.filter((it) => it.kind === "session").map((it) => [it.id, it.mtime])),
+      sizes: Object.fromEntries(m.items.flatMap((it): Array<[string, number]> => (it.kind === "session" && it.size !== undefined ? [[it.id, it.size]] : []))),
       setupHash: createHash("sha256").update(setup).digest("hex"),
       lastRunAt: Date.now(),
     });

@@ -16,7 +16,8 @@ import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { gunzipSync } from "node:zlib";
 import { BRAND_ENV } from "../src/brand.js";
-import { anonymize, bundleSession, pickSession, previewLines, redactedCount, sessionsHere, whoIAm, type SessionFile } from "../src/cloud/share-session.js";
+import { anonymize, bundleSession, nestsDeeper, pickSession, previewLines, redactedCount, sessionsHere, whoIAm, type SessionFile } from "../src/cloud/share-session.js";
+import { timeBar } from "./machine-speed.js";
 import { deleteSharedBundle, shareAllowed, shareSession, type Cloud } from "../src/cloud/workspace.js";
 import { claudeProjectDir } from "../src/notes/session-cost.js";
 import { secretReason } from "../src/notes/secrets.js";
@@ -163,6 +164,61 @@ test("a .env file counts as read only when a command reads it, not when its name
   assert.equal(result(4), "PORT=[redacted]\nREGION=[redacted]");
 });
 
+test("bundleSession: a line nested thousands deep goes scrubbed as text, and the rest of the session still goes", () => {
+  const home = mkdtempSync(join(tmpdir(), "share-deep-"));
+  const folder = join(home, ".claude", "projects", "-work-web");
+  mkdirSync(folder, { recursive: true });
+  const id = "dddd1111-0000-4000-8000-000000000001";
+  // A tool's output can be any JSON; walking 5,000 levels ran out of stack and stopped the whole share.
+  let nested = JSON.stringify(`rotate ${OPENAI} in /Users/maya/web`);
+  for (let i = 0; i < 5000; i++) nested = `{"a":${nested}}`;
+  const lines = [
+    JSON.stringify({ type: "user", timestamp: "2026-11-17T06:00:00.000Z", sessionId: id, cwd: "/work/web", message: { role: "user", content: "parse the tree" } }),
+    `{"type":"user","timestamp":"2026-11-17T06:01:00.000Z","toolUseResult":${nested},"message":{"role":"user","content":"tool output"}}`,
+    JSON.stringify({ type: "assistant", timestamp: "2026-11-17T06:02:00.000Z", message: { id: "msg_02", role: "assistant", content: [{ type: "text", text: "done" }] } }),
+  ];
+  const path = join(folder, `${id}.jsonl`);
+  writeFileSync(path, lines.join("\n") + "\n");
+
+  const b = bundleSession({ id, path, mtime: Date.now(), size: 0 }, ["/Users/maya", "maya"]);
+  const text = gunzipSync(b.gz).toString("utf8");
+  const out = text.trim().split("\n");
+  assert.equal(out.length, 3, "every line goes");
+  assert.equal(b.messages, 3, "the deep line still counts as a message");
+  assert.equal(secretReason(text), null, "the key in the deep line is gone");
+  assert.doesNotMatch(text, /maya/, "so is the sender's home folder");
+  assert.equal(JSON.parse(out[0]!).message.content, "parse the tree", "the lines around it are walked as before");
+  assert.equal(JSON.parse(out[2]!).message.content[0].text, "done");
+});
+
+test("nestsDeeper: counts objects and arrays, not brackets inside strings", () => {
+  assert.equal(nestsDeeper('{"a":[{"b":1}]}', 3), false);
+  assert.equal(nestsDeeper('{"a":[{"b":[1]}]}', 3), true);
+  assert.equal(nestsDeeper(JSON.stringify({ s: "[[[[[[[[{{{{{{{{" }), 2), false, "brackets in a string don't nest");
+  assert.equal(nestsDeeper(JSON.stringify({ s: 'a \\" [[[[ "' }), 2), false, "nor after an escaped quote");
+});
+
+test("redactText and anonymize read a 1 MB word once, not once per letter", () => {
+  const word = "a".repeat(1024 * 1024);
+  // Each of these never finished before: a pattern that could start at any letter read to the word's end from each.
+  const runs: Array<[string, () => unknown]> = [
+    ["a link's key then a long value", () => redactText(`https://x.test/?token=${word}`)],
+    ["a secret's name then a long value", () => redactText(`TOKEN=${word}`)],
+    ["a long word with no @", () => anonymize(word, ["maya@acme.test", "maya"])],
+  ];
+  const bar = timeBar(250, 1500);
+  for (const [name, run] of runs) {
+    const t0 = performance.now();
+    run();
+    const ms = performance.now() - t0;
+    assert.ok(ms < bar, `${name}: ${ms.toFixed(0)} ms, over ${bar.toFixed(0)} ms`);
+  }
+  assert.equal(redactText(`https://x.test/?token=${word}`).text, `https://x.test/?token=${REDACTED}`);
+  assert.equal(redactText(`TOKEN=${word}`).text, `TOKEN=${REDACTED}`);
+  assert.equal(anonymize("mail maya.k+ci@acme.test now", []).text, "mail [email] now", "an address is still found whole");
+  assert.equal(redactText("postgres://app:Xk9vQ2mL7pR4@db.acme.test/main").text, `postgres://app:${REDACTED}@db.acme.test/main`, "and a link's password");
+});
+
 test("pickSession: by number in the list, by id or its start; an unknown or ambiguous one is null", () => {
   const s = (id: string): SessionFile => ({ id, path: `/x/${id}.jsonl`, mtime: 0, size: 1 });
   const list = [s("aaaa1111"), s("aaaa2222"), s("bbbb3333")];
@@ -246,7 +302,7 @@ const CLI = resolve(process.cwd(), "src/cli.ts");
 const TSX = pathToFileURL(require.resolve("tsx")).href;
 
 function cliEnv(home: string): NodeJS.ProcessEnv {
-  return { ...process.env, HOME: home, USERPROFILE: home, TRAIL_HOME: join(home, ".trail"), [BRAND_ENV]: "trail", DO_NOT_TRACK: "1", TRAIL_CLOUD: "1", TRAIL_SHARE_SESSION: "1" };
+  return { ...process.env, HOME: home, USERPROFILE: home, TRAIL_HOME: join(home, ".trail"), [BRAND_ENV]: "trail", DO_NOT_TRACK: "1", TRAIL_CLOUD: "1" };
 }
 
 /** A stand-in Trail on this machine that allows or refuses, and keeps what it was sent. */
@@ -282,19 +338,18 @@ function signIn(home: string, url: string): void {
   writeFileSync(join(home, ".trail", "cloud.json"), JSON.stringify({ ...CLOUD, url }));
 }
 
-test("trail share-session: off in this release unless TRAIL_SHARE_SESSION=1, with nothing read or sent; --stop works without it", async () => {
+test("trail share-session: on with no TRAIL_SHARE_SESSION flag, still asking Trail first; --stop works signed out", async () => {
   const { home, repo } = fakeSession();
   const trail = await standIn(true);
   try {
     signIn(home, trail.url);
-    const env = { ...cliEnv(home), TRAIL_SHARE_SESSION: "" };
-    const off = spawnSync(process.execPath, ["--import", TSX, CLI, "share-session", "--sync"], { cwd: repo, encoding: "utf8", timeout: 60_000, env });
-    assert.equal(off.status, 1, off.stderr);
-    assert.equal(off.stdout, "");
-    assert.equal(off.stderr.trim(), "✗ share-session isn't on in this release yet; to try it, run TRAIL_SHARE_SESSION=1 trail share-session");
-    assert.deepEqual(trail.got, [], "not even the check goes out");
-    assert.ok(!existsSync(join(home, ".trail", "share")), "nothing is scrubbed or copied");
-    const stop = spawnSync(process.execPath, ["--import", TSX, CLI, "share-session", "--stop"], { cwd: repo, encoding: "utf8", timeout: 60_000, env });
+    // cliEnv sets no TRAIL_SHARE_SESSION; async, so the stand-in Trail on this process can answer.
+    const list = await spawnAsync(repo, home, ["--list"]);
+    assert.equal(list.status, 0, list.stderr);
+    assert.match(list.stdout, /^ +1 /m, "this folder's session is listed");
+    assert.deepEqual(trail.got.map((g) => g.path), ["/api/cli/shared-sessions/allowed"], "Trail is asked before anything is read");
+    const out = fakeSession();
+    const stop = spawnSync(process.execPath, ["--import", TSX, CLI, "share-session", "--stop"], { cwd: out.repo, encoding: "utf8", timeout: 60_000, env: cliEnv(out.home) });
     assert.equal(stop.status, 0, stop.stderr);
     assert.match(stop.stderr, /nothing to stop/);
   } finally {
@@ -302,12 +357,13 @@ test("trail share-session: off in this release unless TRAIL_SHARE_SESSION=1, wit
   }
 });
 
-test("trail share-session: not signed in, one line and nothing read or sent", () => {
+test("trail share-session: not signed in and no terminal, one line saying what to run, and nothing read or sent", () => {
   const { home, repo } = fakeSession();
   const r = spawnSync(process.execPath, ["--import", TSX, CLI, "share-session"], { cwd: repo, encoding: "utf8", timeout: 60_000, env: cliEnv(home) });
   assert.equal(r.status, 1, r.stderr);
   assert.equal(r.stdout, "");
-  assert.equal(r.stderr.trim(), "✗ internal only: share-session is for the Trail team, signed in to team.trailhq.com with a trailhq.com or nanonets.com email");
+  assert.equal(r.stderr.trim(), "✗ not signed in to Trail · run trail login, then trail share-session again (Trail team only: a trailhq.com or nanonets.com email)");
+  assert.ok(!existsSync(join(home, ".trail", "share")), "nothing is scrubbed or copied");
 });
 
 test("trail share-session: signed in to another workspace, the same one line, and only the check is sent", async () => {
@@ -365,10 +421,10 @@ test("trail share-session --once: without a terminal it scrubs the whole Claude 
     signIn(home, trail.url);
     const shown = await spawnAsync(repo, home, ["--once"]);
     assert.equal(shown.status, 0, shown.stderr);
-    assert.match(shown.stdout, /^Your Claude, last 30 days, ready to send to the Trail team$/m);
-    assert.match(shown.stdout, /^Sessions {2}1 session in 1 folder · [A-Z][a-z]{2} \d{1,2} · /m);
-    assert.match(shown.stdout, /^ {12}1 {2}\/work\/web {2}1 session$/m);
-    assert.match(shown.stdout, /^Copy {6}~[\\/]\.trail[\\/]share[\\/]\d{4}-\d{2}-\d{2}-\d{4} {2}every file exactly as it will go/m);
+    assert.match(shown.stdout, /^Send your Claude to the Trail team, once$/m);
+    assert.match(shown.stdout, /^ {2}Sessions {3}1 from the last 30 days \([A-Z][a-z]{2} \d{1,2}\), /m);
+    assert.match(shown.stdout, /^ {2}1 {2}\/work\/web {2}1 session$/m);
+    assert.match(shown.stdout, /^Read every file first: ~[\\/]\.trail[\\/]share[\\/]\d{4}-\d{2}-\d{2}-\d{4}[\\/]SUMMARY\.md$/m);
     assert.match(shown.stdout, /nothing sent\. Show the person what's above and the copy at ~[\\/]\.trail[\\/]share[\\/][\d-]+; only if they say yes, run trail share-session --once --yes/);
     assert.ok(!trail.got.some((g) => g.method === "POST"), "nothing is posted without a yes");
     const root = join(home, ".trail", "share");
@@ -456,10 +512,9 @@ test("trail share-session keeps sending by default: says so, --yes turns it on, 
     signIn(home, trail.url);
     const shown = await spawnAsync(repo, home, []);
     assert.equal(shown.status, 0, shown.stderr);
-    assert.match(shown.stdout, /^Your Claude, last 30 days and from now on, ready to send to the Trail team$/m);
-    assert.match(shown.stdout, /^Keeps on  after this, each Claude Code session you start sends what changed since, .* trail share-session --stop stops it$/m);
+    assert.match(shown.stdout, /^Send your Claude to the Trail team$/m);
+    assert.match(shown.stdout, /^ {2}· Each new Claude Code session sends what changed \(one hook in ~\/\.claude\/settings\.json\)\.\n {4}Stop with: trail share-session --stop$/m);
     assert.match(shown.stdout, /only if they say yes, run trail share-session --yes,/);
-    assert.match(shown.stdout, /^Hook {6}one entry in ~\/\.claude\/settings\.json, so it runs in every folder/m);
     assert.ok(!existsSync(join(home, ".claude", "settings.json")), "nothing is added before the yes");
     assert.ok(!trail.got.some((g) => g.method === "POST"));
 
@@ -481,6 +536,11 @@ test("trail share-session keeps sending by default: says so, --yes turns it on, 
 
     const oldSwitch = await spawnAsync(repo, home, ["--sync"]);
     assert.match(oldSwitch.stdout, /^Sending to the Trail team since /m, "--sync, the old switch, still works");
+
+    utimesSync(transcript, ago(20), ago(20));
+    const moved = await spawnTrail(repo, home, ["_share-sync"]);
+    assert.equal(moved.status, 0, moved.stderr);
+    assert.equal(trail.got.filter((g) => g.method === "POST").length, 2, "a session whose time moved with nothing written doesn't go again");
 
     appendFileSync(transcript, JSON.stringify({ type: "user", message: { role: "user", content: "and one more thing" } }) + "\n");
     utimesSync(transcript, ago(15), ago(15));
