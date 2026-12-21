@@ -25,10 +25,11 @@
  *   • Cursor/Codex  — MCP server boot (src/mcp/server.ts), and any CLI command
  */
 import { existsSync, readFileSync } from 'node:fs';
-import { spawn } from 'node:child_process';
 import { join } from 'node:path';
 import { homedir } from 'node:os';
 import { readJson, writeJsonAtomic, cacheDir } from './util/state.js';
+import { startBackgroundWorker } from './util/background-worker.js';
+import { homeFolderRefusal } from './init-guard.js';
 import { HOSTS, hostRelPath } from './hosts/registry.js';
 import { markersFor } from './hosts/sections.js';
 import { getNpmViewVersion, readCurrentVersion } from './cli-meta.js';
@@ -137,17 +138,8 @@ export function maybeRefreshInBackground(
   const cache = readUpdateCache(home);
   if (!needsRefresh(cache, now)) return false;
   writeUpdateCache({ latest: cache?.latest ?? null, checkedAt: now }, home);
-  try {
-    const child = spawn(process.execPath, [graftCliPath(), '_update-check'], {
-      detached: true,
-      stdio: 'ignore',
-      windowsHide: true,
-    });
-    child.unref();
-    return true;
-  } catch {
-    return false; // no spawn (sandbox, ENOMEM) — the nudge just uses the old cache
-  }
+  if (readUpdateCache(home)?.checkedAt !== now) return false;
+  return startBackgroundWorker([graftCliPath(), '_update-check']);
 }
 
 /** One line, or nothing. Nothing is the common case — don't spend context on
@@ -181,6 +173,8 @@ export interface WiringOpts {
   hooks: boolean;
   /** false → skip Claude Code statusLine (`--no-statusline` / GRAFT_NO_STATUSLINE). */
   statusline: boolean;
+  /** `--agents auto`: the only hosts that write outside the repo (the agents installed when it ran). Absent → every wired host. */
+  laptop?: string[];
 }
 
 export const DEFAULT_WIRING_OPTS: WiringOpts = { global: true, mcp: true, hooks: true, statusline: true };
@@ -285,9 +279,18 @@ export function reconcileWiring(
     wired?: (repo: string) => string[];
     rewrite: (repo: string, hosts: string[], opts: WiringOpts, toTrail: boolean) => void;
     toTrail?: (repo: string) => boolean;
+    /** Overrides homedir() in tests. */
+    home?: string;
   },
 ): WiringRefresh | null {
   try {
+    // #829: user-scope agent wiring (~/.claude/helpers, ~/.claude/skills, the
+    // graft MCP entry) makes the home folder look like a wired repository, and
+    // a version-change upkeep would then refresh ~ — deleting user-scope
+    // helpers and skills and disabling the graft MCP server with nothing
+    // registered in its place. The home folder is not a repository; the same
+    // refusal `init` already gives, applied before anything is read or written.
+    if (homeFolderRefusal(repo, deps.home) !== null) return null;
     const stamp = readStamp(repo);
     const toTrail = deps.toTrail?.(repo) ?? false;
     if (stamp && stamp.version === current && !toTrail) return null;
